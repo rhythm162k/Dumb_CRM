@@ -1,8 +1,6 @@
-import { and, eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { auditLogs, companies, contacts } from '../src/db/schema';
-import { buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -14,9 +12,9 @@ const url = (w: Who) => `/api/workspaces/${w.workspaceId}/contacts/import`;
 const importRows = (w: Who, rows: Row[], extra: Row = {}) =>
   w.agent.post(url(w)).send({ rows, ...extra });
 const allContacts = (w: Who) =>
-  db.select().from(contacts).where(eq(contacts.workspaceId, w.workspaceId));
+  collection('contacts').find({ workspaceId: w.workspaceId }).toArray();
 const allCompanies = (w: Who) =>
-  db.select().from(companies).where(eq(companies.workspaceId, w.workspaceId));
+  collection('companies').find({ workspaceId: w.workspaceId }).toArray();
 
 describe('importing contacts', () => {
   it('creates contacts, splits tags and creates each company once (ignoring case)', async () => {
@@ -250,10 +248,7 @@ describe('import safety', () => {
     const rows = [{ firstName: 'Ada', email: 'secret-person@example.com' }];
     await importRows(a, rows, { dryRun: true });
     const action = (name: string) =>
-      db
-        .select()
-        .from(auditLogs)
-        .where(and(eq(auditLogs.workspaceId, a.workspaceId), eq(auditLogs.action, name)));
+      collection('audit_logs').find({ workspaceId: a.workspaceId, action: name }).toArray();
     expect(await action('contact.imported')).toHaveLength(0);
 
     await importRows(a, rows);

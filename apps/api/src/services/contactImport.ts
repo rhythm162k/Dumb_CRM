@@ -1,13 +1,9 @@
-import { and, eq, isNotNull } from 'drizzle-orm';
-import type { ZodError } from 'zod';
-import { importContactRowSchema } from '@crm/shared';
-import type { Db } from '../db/client';
-import { companies, contacts } from '../db/schema';
-import { one } from '../lib/db';
+import type { infer as SchemaOutput, ZodError } from 'zod';
+import { importContactRowSchema, type importContactsSchema } from '@crm/shared';
+import { newUpdatedRecord, type WorkspaceDb } from '../db/client';
+import type { Company, Contact } from '../db/schema';
 
-type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
-
-export interface ImportRowError {
+interface ImportRowError {
   /** 0-based position in the submitted rows */
   row: number;
   message: string;
@@ -45,47 +41,14 @@ function describe(error: ZodError): string {
   return label ? `${label}: ${message}` : message;
 }
 
-// thrown after a dry run so the transaction rolls back and nothing is saved
-class Rollback extends Error {
-  constructor(readonly result: ImportResult) {
-    super('dry run');
-  }
-}
-
-export interface ImportOptions {
-  workspaceId: string;
-  rows: Record<string, unknown>[];
-  duplicates: 'skip' | 'update';
-  dryRun: boolean;
-}
-
-/**
- * Imports contacts in one transaction. A dry run executes exactly the same steps and then rolls
- * back, so the preview is always what the real import would do. Rows that fail validation are
- * reported and left out; they never stop the other rows.
- */
+/** Runs inside the request transaction, using the same import plan for previews and commits. */
 export async function importContacts(
-  db: Db,
+  db: WorkspaceDb,
   userId: string,
-  opts: ImportOptions,
+  { rows, duplicates, dryRun }: SchemaOutput<typeof importContactsSchema>,
 ): Promise<ImportResult> {
-  try {
-    return await db.transaction(async (tx) => {
-      const result = await run(tx, userId, opts);
-      if (opts.dryRun) throw new Rollback(result);
-      return result;
-    });
-  } catch (err) {
-    if (err instanceof Rollback) return err.result;
-    throw err;
-  }
-}
-
-async function run(
-  tx: Tx,
-  userId: string,
-  { workspaceId, rows, duplicates, dryRun }: ImportOptions,
-) {
+  const contacts = db.records('contacts');
+  const companies = db.records('companies');
   const result: ImportResult = {
     dryRun,
     created: 0,
@@ -96,19 +59,16 @@ async function run(
     errors: [],
   };
 
-  const existing = await tx
-    .select({ id: contacts.id, email: contacts.email, tags: contacts.tags })
-    .from(contacts)
-    .where(and(eq(contacts.workspaceId, workspaceId), isNotNull(contacts.email)));
+  const existing = await contacts.find({ email: { $ne: null } });
   const byEmail = new Map<string, { id: string; tags: string[] }>();
-  for (const c of existing)
-    if (c.email) byEmail.set(c.email.toLowerCase(), { id: c.id, tags: c.tags });
+  for (const c of existing) if (c.emailKey) byEmail.set(c.emailKey, { id: c.id, tags: c.tags });
 
-  const companyRows = await tx
-    .select({ id: companies.id, name: companies.name })
-    .from(companies)
-    .where(eq(companies.workspaceId, workspaceId));
-  const companyByName = new Map(companyRows.map((c) => [c.name.toLowerCase(), c.id]));
+  const companyRows = await companies.find();
+  const companyByName = new Map(companyRows.map((c) => [c.nameKey, c.id]));
+
+  const newCompanies: Company[] = [];
+  const newContacts: Contact[] = [];
+  const updates: Parameters<typeof contacts.updateBatch>[0] = [];
 
   for (const [index, raw] of rows.entries()) {
     const parsed = importContactRowSchema.safeParse(raw);
@@ -132,12 +92,17 @@ async function run(
       const key = company.toLowerCase();
       companyId = companyByName.get(key) ?? null;
       if (!companyId) {
-        companyId = one(
-          await tx
-            .insert(companies)
-            .values({ workspaceId, name: company })
-            .returning({ id: companies.id }),
-        ).id;
+        const record = newUpdatedRecord();
+        companyId = record.id;
+        newCompanies.push({
+          ...record,
+          workspaceId: db.id,
+          name: company,
+          nameKey: key,
+          website: null,
+          industry: null,
+          notes: null,
+        });
         companyByName.set(key, companyId);
         result.companiesCreated++;
       }
@@ -146,9 +111,9 @@ async function run(
     if (duplicate) {
       // update: the file only fills in or changes values; an empty cell never erases existing data
       const mergedTags = tags.length ? [...new Set([...duplicate.tags, ...tags])] : undefined;
-      await tx
-        .update(contacts)
-        .set({
+      updates.push({
+        filter: { id: duplicate.id },
+        fields: {
           firstName: fields.firstName,
           ...(fields.lastName ? { lastName: fields.lastName } : {}),
           ...(fields.phone ? { phone: fields.phone } : {}),
@@ -157,20 +122,31 @@ async function run(
           ...(companyId ? { companyId } : {}),
           ...(mergedTags ? { tags: mergedTags } : {}),
           updatedAt: new Date(),
-        })
-        .where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.id, duplicate.id)));
+        },
+      });
       if (mergedTags) duplicate.tags = mergedTags;
       result.updated++;
     } else {
-      const created = one(
-        await tx
-          .insert(contacts)
-          .values({ ...fields, email, tags, companyId, workspaceId, createdBy: userId })
-          .returning({ id: contacts.id }),
-      );
-      if (email) byEmail.set(email, { id: created.id, tags });
+      const record = newUpdatedRecord();
+      newContacts.push({
+        ...record,
+        ...fields,
+        email,
+        emailKey: email?.toLowerCase() ?? null,
+        tags,
+        companyId,
+        workspaceId: db.id,
+        createdBy: userId,
+      });
+      if (email) byEmail.set(email, { id: record.id, tags });
       result.created++;
     }
+  }
+  if (!dryRun) {
+    await companies.insertMany(newCompanies);
+    await contacts.insertMany(newContacts);
+    // Preserve file order when several rows update the same contact.
+    await contacts.updateBatch(updates);
   }
   return result;
 }

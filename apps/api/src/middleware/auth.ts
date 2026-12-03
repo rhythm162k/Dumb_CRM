@@ -1,13 +1,11 @@
 import type { RequestHandler } from 'express';
-import { and, eq } from 'drizzle-orm';
-import { can, type Permission } from '@crm/shared';
-import { z } from 'zod';
+import { can, recordIdSchema, type Permission } from '@crm/shared';
 import type { Config } from '../config';
 import type { Db } from '../db/client';
-import { workspaceMembers } from '../db/schema';
 import { wrap } from '../lib/async';
 import { ACCESS_COOKIE } from '../lib/cookies';
 import { verifyAccessToken } from '../lib/tokens';
+import { getMember } from '../services/workspaces';
 import { AppError } from './errors';
 
 export const authenticate =
@@ -26,20 +24,12 @@ export const authenticate =
  */
 export const requireMember = (db: Db): RequestHandler =>
   wrap(async (req, _res, next) => {
-    const workspaceId = req.params['workspaceId'] ?? '';
-    if (!z.guid().safeParse(workspaceId).success) {
+    const parsed = recordIdSchema.safeParse(req.params['workspaceId']);
+    if (!parsed.success) {
       throw new AppError(404, 'Workspace not found', 'not_found');
     }
-    const [membership] = await db
-      .select({ role: workspaceMembers.role })
-      .from(workspaceMembers)
-      .where(
-        and(
-          eq(workspaceMembers.workspaceId, workspaceId),
-          eq(workspaceMembers.userId, req.userId ?? ''),
-        ),
-      )
-      .limit(1);
+    const workspaceId = parsed.data;
+    const membership = await getMember(db, workspaceId, req.userId ?? '');
     if (!membership) throw new AppError(404, 'Workspace not found', 'not_found');
     req.workspace = { id: workspaceId, role: membership.role };
     next();

@@ -1,8 +1,6 @@
-import { eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { auditLogs } from '../src/db/schema';
-import { addMember, buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { addMember, buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -103,7 +101,7 @@ describe('creating activities', () => {
     const a = await signUp(app);
     const contact = await makeContact(a);
     const id = (await note(a, { contactId: contact.id })).body.activity.id;
-    const logs = await db.select().from(auditLogs).where(eq(auditLogs.action, 'activity.created'));
+    const logs = await collection('audit_logs').find({ action: 'activity.created' }).toArray();
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({ entityId: id, workspaceId: a.workspaceId, actorId: a.userId });
     expect(JSON.stringify(logs[0]?.metadata)).not.toContain('Spoke on the phone');
@@ -194,7 +192,7 @@ describe('updating', () => {
     expect(reopened.body.activity.completedAt).toBeNull();
 
     expect(
-      await db.select().from(auditLogs).where(eq(auditLogs.action, 'activity.completed')),
+      await collection('audit_logs').find({ action: 'activity.completed' }).toArray(),
     ).toHaveLength(2);
   });
 
@@ -236,7 +234,7 @@ describe('deleting and permissions', () => {
     expect((await member.agent.delete(url(owner, `/${membersNote}`))).status).toBe(204);
     expect((await admin.agent.delete(url(owner, `/${ownersNote}`))).status).toBe(204);
     expect(
-      await db.select().from(auditLogs).where(eq(auditLogs.action, 'activity.deleted')),
+      await collection('audit_logs').find({ action: 'activity.deleted' }).toArray(),
     ).toHaveLength(2);
   });
 

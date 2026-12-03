@@ -1,56 +1,56 @@
 import { Router } from 'express';
-import { and, asc, eq, ilike, ne, sql } from 'drizzle-orm';
-import { createCompanySchema, listCompaniesQuery, updateCompanySchema } from '@crm/shared';
-import { z } from 'zod';
-import type { Db } from '../db/client';
-import { companies } from '../db/schema';
+import {
+  recordIdSchema,
+  createCompanySchema,
+  listCompaniesQuery,
+  updateCompanySchema,
+} from '@crm/shared';
+import type { Filter } from 'mongodb';
+import type { Company } from '../db/schema';
+import { newUpdatedRecord, type Db } from '../db/client';
+import { tenantDb, tenantHandler } from '../lib/tenant';
 import { audit } from '../lib/audit';
-import { wrap } from '../lib/async';
 import { EXPORT_LIMIT, isoOrNull, sendCsv } from '../lib/csv';
-import { ctx, likePattern } from '../lib/ctx';
-import { isUniqueViolation, one } from '../lib/db';
+import { ctx, searchPattern } from '../lib/ctx';
+import { isUniqueViolation } from '../lib/db';
 import { requirePermission } from '../middleware/auth';
 import { AppError } from '../middleware/errors';
 
-const uuid = z.guid(); // any 8-4-4-4-12 hex id, like zod 3's .uuid()
+type CompanyView = Omit<Company, 'workspaceId' | 'nameKey'> & { contactCount: number };
+
 const duplicate = (existingId?: string) =>
   new AppError(409, 'A company with this name already exists', 'duplicate_company', { existingId });
 
-export function companiesRouter(db: Db) {
+export function companiesRouter(database: Db) {
   const r = Router();
+  const wrap = tenantHandler(database);
 
-  const columns = {
-    id: companies.id,
-    name: companies.name,
-    website: companies.website,
-    industry: companies.industry,
-    notes: companies.notes,
-    createdAt: companies.createdAt,
-    updatedAt: companies.updatedAt,
-    contactCount: sql<number>`(select count(*)::int from contacts where contacts.company_id = "companies"."id")`,
-  };
+  function records() {
+    return tenantDb().records('companies');
+  }
 
-  async function get(workspaceId: string, id: string) {
-    const [row] = await db
-      .select(columns)
-      .from(companies)
-      .where(and(eq(companies.workspaceId, workspaceId), eq(companies.id, id)))
-      .limit(1);
+  function list(where: Filter<Company>, sort: Record<string, 1 | -1>, limit: number, skip = 0) {
+    const db = tenantDb();
+    return records().aggregate<CompanyView>(where, [
+      { $sort: sort },
+      { $skip: skip },
+      { $limit: limit },
+      db.lookup('contacts', 'id', 'linked', { id: 1 }, 'companyId', [{ $count: 'count' }]),
+      { $set: { contactCount: { $ifNull: [{ $first: '$linked.count' }, 0] } } },
+      { $unset: ['_id', 'workspaceId', 'nameKey', 'linked'] },
+    ]);
+  }
+
+  async function get(id: string) {
+    const [row] = await list({ id }, { id: 1 }, 1);
     return row;
   }
 
-  async function assertNameFree(workspaceId: string, name: string, exceptId?: string) {
-    const [existing] = await db
-      .select({ id: companies.id })
-      .from(companies)
-      .where(
-        and(
-          eq(companies.workspaceId, workspaceId),
-          sql`lower(${companies.name}) = ${name.toLowerCase()}`,
-          exceptId ? ne(companies.id, exceptId) : undefined,
-        ),
-      )
-      .limit(1);
+  async function assertNameFree(name: string, exceptId?: string) {
+    const existing = await records().findOne({
+      nameKey: name.toLowerCase(),
+      ...(exceptId ? { id: { $ne: exceptId } } : {}),
+    });
     if (existing) throw duplicate(existing.id);
   }
 
@@ -58,23 +58,10 @@ export function companiesRouter(db: Db) {
     '/',
     requirePermission('data:read'),
     wrap(async (req, res) => {
-      const { workspaceId } = ctx(req);
       const { q, page, pageSize } = listCompaniesQuery.parse(req.query);
-      const where = and(
-        eq(companies.workspaceId, workspaceId),
-        q ? ilike(companies.name, likePattern(q)) : undefined,
-      );
-      const items = await db
-        .select(columns)
-        .from(companies)
-        .where(where)
-        .orderBy(sql`lower(${companies.name})`, companies.id)
-        .limit(pageSize)
-        .offset((page - 1) * pageSize);
-      const [{ total } = { total: 0 }] = await db
-        .select({ total: sql<number>`count(*)::int` })
-        .from(companies)
-        .where(where);
+      const where = q ? { name: searchPattern(q) } : {};
+      const items = await list(where, { nameKey: 1, id: 1 }, pageSize, (page - 1) * pageSize);
+      const total = await records().count(where);
       res.json({ items, total, page, pageSize });
     }),
   );
@@ -84,19 +71,14 @@ export function companiesRouter(db: Db) {
     '/export.csv',
     requirePermission('data:read'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
-      const rows = await db
-        .select(columns)
-        .from(companies)
-        .where(eq(companies.workspaceId, workspaceId))
-        .orderBy(asc(companies.name), companies.id)
-        .limit(EXPORT_LIMIT);
+      const db = tenantDb();
+      const { userId } = ctx(req);
+      const rows = await list({}, { name: 1, id: 1 }, EXPORT_LIMIT);
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'company.exported',
         entityType: 'workspace',
-        entityId: workspaceId,
+        entityId: db.id,
         metadata: { rows: rows.length },
       });
       sendCsv(
@@ -119,29 +101,29 @@ export function companiesRouter(db: Db) {
     '/',
     requirePermission('data:write'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
+      const db = tenantDb();
+      const { userId } = ctx(req);
       const input = createCompanySchema.parse(req.body);
-      await assertNameFree(workspaceId, input.name);
+      await assertNameFree(input.name);
       let created;
       try {
-        created = one(
-          await db
-            .insert(companies)
-            .values({ ...input, workspaceId })
-            .returning({ id: companies.id }),
-        );
+        created = await records().insert({
+          ...newUpdatedRecord(),
+          ...input,
+          nameKey: input.name.toLowerCase(),
+          workspaceId: db.id,
+        });
       } catch (err) {
         if (isUniqueViolation(err)) throw duplicate();
         throw err;
       }
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'company.created',
         entityType: 'company',
         entityId: created.id,
       });
-      res.status(201).json({ company: await get(workspaceId, created.id) });
+      res.status(201).json({ company: await get(created.id) });
     }),
   );
 
@@ -149,8 +131,7 @@ export function companiesRouter(db: Db) {
     '/:id',
     requirePermission('data:read'),
     wrap(async (req, res) => {
-      const { workspaceId } = ctx(req);
-      const company = await get(workspaceId, uuid.parse(req.params['id']));
+      const company = await get(recordIdSchema.parse(req.params['id']));
       if (!company) throw new AppError(404, 'Company not found', 'not_found');
       res.json({ company });
     }),
@@ -160,34 +141,37 @@ export function companiesRouter(db: Db) {
     '/:id',
     requirePermission('data:write'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
-      const id = uuid.parse(req.params['id']);
+      const db = tenantDb();
+      const { userId } = ctx(req);
+      const id = recordIdSchema.parse(req.params['id']);
       const input = updateCompanySchema.parse(req.body);
       if (Object.values(input).every((v) => v === undefined)) {
         throw new AppError(400, 'Nothing to update', 'empty_update');
       }
-      if (input.name) await assertNameFree(workspaceId, input.name, id);
+      if (input.name) await assertNameFree(input.name, id);
       let updated;
       try {
-        updated = await db
-          .update(companies)
-          .set({ ...input, updatedAt: new Date() })
-          .where(and(eq(companies.workspaceId, workspaceId), eq(companies.id, id)))
-          .returning({ id: companies.id });
+        updated = await records().update(
+          { id },
+          {
+            ...input,
+            ...(input.name ? { nameKey: input.name.toLowerCase() } : {}),
+            updatedAt: new Date(),
+          },
+        );
       } catch (err) {
         if (isUniqueViolation(err)) throw duplicate();
         throw err;
       }
-      if (updated.length === 0) throw new AppError(404, 'Company not found', 'not_found');
+      if (updated.matchedCount === 0) throw new AppError(404, 'Company not found', 'not_found');
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'company.updated',
         entityType: 'company',
         entityId: id,
         metadata: { fields: Object.keys(input) },
       });
-      res.json({ company: await get(workspaceId, id) });
+      res.json({ company: await get(id) });
     }),
   );
 
@@ -195,15 +179,14 @@ export function companiesRouter(db: Db) {
     '/:id',
     requirePermission('data:delete'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
-      const id = uuid.parse(req.params['id']);
-      const deleted = await db
-        .delete(companies)
-        .where(and(eq(companies.workspaceId, workspaceId), eq(companies.id, id)))
-        .returning({ id: companies.id });
-      if (deleted.length === 0) throw new AppError(404, 'Company not found', 'not_found');
+      const db = tenantDb();
+      const { userId } = ctx(req);
+      const id = recordIdSchema.parse(req.params['id']);
+      const deleted = await records().delete({ id });
+      if (!deleted.deletedCount) throw new AppError(404, 'Company not found', 'not_found');
+      await db.records('contacts').updateMany({ companyId: id }, { companyId: null });
+      await db.records('deals').updateMany({ companyId: id }, { companyId: null });
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'company.deleted',
         entityType: 'company',

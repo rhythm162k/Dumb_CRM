@@ -1,5 +1,8 @@
 import { z } from 'zod';
 
+// UUIDs are stored in canonical lowercase, including records imported from PostgreSQL.
+export const recordIdSchema = z.guid().transform((value) => value.toLowerCase());
+
 export const emailSchema = z
   .string()
   .trim()

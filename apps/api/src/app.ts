@@ -20,9 +20,8 @@ import { dealsRouter } from './routes/deals';
 import { createAuthService } from './services/auth';
 import type { EmailService } from './services/email';
 import type { GoogleClient } from './services/google';
-import { scopedDb, tenantScope } from './lib/tenant';
 
-export interface AppDeps {
+interface AppDeps {
   config: Config;
   db: Db;
   email: EmailService;
@@ -88,16 +87,14 @@ export function createApp({ config, db, email, google, checkDb }: AppDeps) {
   const auth = createAuthService({ db, config, email });
   app.use('/api/auth', authRouter({ config, db, auth, google }));
 
-  // tenant-scoped CRM data: sign in, be a member of :workspaceId, then run in a transaction that
-  // Postgres row-level security restricts to that workspace (see lib/tenant.ts)
-  const scoped = [authenticate(config), requireMember(db), tenantScope(db)];
-  const tenantDb = scopedDb(db);
-  app.use('/api/workspaces/:workspaceId/companies', ...scoped, companiesRouter(tenantDb));
-  app.use('/api/workspaces/:workspaceId/contacts', ...scoped, contactsRouter(tenantDb));
-  app.use('/api/workspaces/:workspaceId/deals', ...scoped, dealsRouter(tenantDb));
-  app.use('/api/workspaces/:workspaceId/activities', ...scoped, activitiesRouter(tenantDb));
-  app.use('/api/workspaces/:workspaceId/dashboard', ...scoped, dashboardRouter(tenantDb));
-  app.use('/api/workspaces/:workspaceId/audit', ...scoped, auditRouter(tenantDb));
+  // Membership is checked before opening the workspace-scoped MongoDB transaction.
+  const scoped = [authenticate(config), requireMember(db)];
+  app.use('/api/workspaces/:workspaceId/companies', ...scoped, companiesRouter(db));
+  app.use('/api/workspaces/:workspaceId/contacts', ...scoped, contactsRouter(db));
+  app.use('/api/workspaces/:workspaceId/deals', ...scoped, dealsRouter(db));
+  app.use('/api/workspaces/:workspaceId/activities', ...scoped, activitiesRouter(db));
+  app.use('/api/workspaces/:workspaceId/dashboard', ...scoped, dashboardRouter(db));
+  app.use('/api/workspaces/:workspaceId/audit', ...scoped, auditRouter(db));
   app.use('/api/workspaces', workspacesRouter({ config, db }));
 
   app.use(notFound);

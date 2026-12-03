@@ -1,25 +1,29 @@
 import { Router } from 'express';
-import { and, asc, desc, eq, ilike, ne, or, sql } from 'drizzle-orm';
 import {
+  recordIdSchema,
   createContactSchema,
   IMPORT_MAX_ROWS,
   importContactsSchema,
   listContactsQuery,
   updateContactSchema,
 } from '@crm/shared';
-import { z } from 'zod';
-import type { Db } from '../db/client';
-import { companies, contacts } from '../db/schema';
+import type { Document, Filter } from 'mongodb';
+import type { Contact } from '../db/schema';
+
+import { newUpdatedRecord, type Db } from '../db/client';
+import { tenantDb, tenantHandler } from '../lib/tenant';
 import { audit } from '../lib/audit';
-import { wrap } from '../lib/async';
 import { EXPORT_LIMIT, isoOrNull, sendCsv } from '../lib/csv';
-import { ctx, likePattern } from '../lib/ctx';
-import { isUniqueViolation, one } from '../lib/db';
+import { ctx, searchPattern } from '../lib/ctx';
+import { isUniqueViolation } from '../lib/db';
 import { requirePermission } from '../middleware/auth';
 import { AppError } from '../middleware/errors';
 import { importContacts } from '../services/contactImport';
 
-const uuid = z.guid(); // any 8-4-4-4-12 hex id, like zod 3's .uuid()
+type ContactView = Omit<Contact, 'workspaceId' | 'emailKey' | 'createdBy'> & {
+  companyName: string | null;
+};
+
 const duplicate = (existing?: { id: string; name: string }) =>
   new AppError(
     409,
@@ -30,61 +34,42 @@ const duplicate = (existing?: { id: string; name: string }) =>
     { existingId: existing?.id },
   );
 
-export function contactsRouter(db: Db) {
+export function contactsRouter(database: Db) {
   const r = Router();
+  const wrap = tenantHandler(database);
 
-  const columns = {
-    id: contacts.id,
-    firstName: contacts.firstName,
-    lastName: contacts.lastName,
-    email: contacts.email,
-    phone: contacts.phone,
-    jobTitle: contacts.jobTitle,
-    tags: contacts.tags,
-    notes: contacts.notes,
-    companyId: contacts.companyId,
-    companyName: companies.name,
-    createdAt: contacts.createdAt,
-    updatedAt: contacts.updatedAt,
-  };
+  function records() {
+    return tenantDb().records('contacts');
+  }
 
-  async function get(workspaceId: string, id: string) {
-    const [row] = await db
-      .select(columns)
-      .from(contacts)
-      .leftJoin(companies, eq(companies.id, contacts.companyId))
-      .where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.id, id)))
-      .limit(1);
+  function companyJoin(): Document[] {
+    return [
+      tenantDb().lookup('companies', 'companyId', 'company', { name: 1 }),
+      { $set: { companyName: { $ifNull: [{ $first: '$company.name' }, null] } } },
+      { $unset: ['_id', 'workspaceId', 'emailKey', 'createdBy', 'company'] },
+    ];
+  }
+
+  async function get(id: string) {
+    const [row] = await records().aggregate<ContactView>({ id }, companyJoin());
     return row;
   }
 
-  // a contact may only point at a company from its own workspace
-  async function assertCompany(workspaceId: string, companyId: string | null | undefined) {
-    if (!companyId) return;
-    const [company] = await db
-      .select({ id: companies.id })
-      .from(companies)
-      .where(and(eq(companies.id, companyId), eq(companies.workspaceId, workspaceId)))
-      .limit(1);
-    if (!company) throw new AppError(400, 'Company not found in this workspace', 'invalid_company');
+  async function assertCompany(companyId: string | null | undefined) {
+    if (companyId && !(await tenantDb().records('companies').findOne({ id: companyId }))) {
+      throw new AppError(400, 'Company not found in this workspace', 'invalid_company');
+    }
   }
 
-  async function assertEmailFree(workspaceId: string, email: string, exceptId?: string) {
-    const [existing] = await db
-      .select({ id: contacts.id, first: contacts.firstName, last: contacts.lastName })
-      .from(contacts)
-      .where(
-        and(
-          eq(contacts.workspaceId, workspaceId),
-          sql`lower(${contacts.email}) = ${email.toLowerCase()}`,
-          exceptId ? ne(contacts.id, exceptId) : undefined,
-        ),
-      )
-      .limit(1);
+  async function assertEmailFree(email: string, exceptId?: string) {
+    const existing = await records().findOne({
+      emailKey: email.toLowerCase(),
+      ...(exceptId ? { id: { $ne: exceptId } } : {}),
+    });
     if (existing) {
       throw duplicate({
         id: existing.id,
-        name: [existing.first, existing.last].filter(Boolean).join(' '),
+        name: [existing.firstName, existing.lastName].filter(Boolean).join(' '),
       });
     }
   }
@@ -93,35 +78,55 @@ export function contactsRouter(db: Db) {
     '/',
     requirePermission('data:read'),
     wrap(async (req, res) => {
-      const { workspaceId } = ctx(req);
       const { q, page, pageSize, companyId, tag } = listContactsQuery.parse(req.query);
-      const like = q ? likePattern(q) : undefined;
-      const where = and(
-        eq(contacts.workspaceId, workspaceId),
-        companyId ? eq(contacts.companyId, companyId) : undefined,
-        tag ? sql`${contacts.tags} @> ARRAY[${tag}]::text[]` : undefined,
-        like
-          ? or(
-              ilike(sql`concat_ws(' ', ${contacts.firstName}, ${contacts.lastName})`, like),
-              ilike(contacts.email, like),
-              ilike(contacts.phone, like),
-              ilike(companies.name, like),
-            )
-          : undefined,
-      );
-      const items = await db
-        .select(columns)
-        .from(contacts)
-        .leftJoin(companies, eq(companies.id, contacts.companyId))
-        .where(where)
-        .orderBy(desc(contacts.createdAt), contacts.id)
-        .limit(pageSize)
-        .offset((page - 1) * pageSize);
-      const [{ total } = { total: 0 }] = await db
-        .select({ total: sql<number>`count(*)::int` })
-        .from(contacts)
-        .leftJoin(companies, eq(companies.id, contacts.companyId))
-        .where(where);
+      const where: Filter<Contact> = {
+        ...(companyId ? { companyId } : {}),
+        ...(tag ? { tags: tag } : {}),
+      };
+      const search: Document[] = q
+        ? [
+            {
+              $set: {
+                fullName: {
+                  $concat: [
+                    '$firstName',
+                    { $cond: [{ $eq: ['$lastName', null] }, '', { $concat: [' ', '$lastName'] }] },
+                  ],
+                },
+              },
+            },
+            {
+              $match: {
+                $or: ['fullName', 'email', 'phone', 'companyName'].map((field) => ({
+                  [field]: searchPattern(q),
+                })),
+              },
+            },
+            { $unset: 'fullName' },
+          ]
+        : [];
+      const pageStages = [
+        { $sort: { createdAt: -1, id: 1 } },
+        { $skip: (page - 1) * pageSize },
+        { $limit: pageSize },
+      ];
+      let items: ContactView[];
+      let total: number;
+      if (q) {
+        const [result] = await records().aggregate<{
+          items: ContactView[];
+          count: { total: number }[];
+        }>(where, [
+          ...companyJoin(),
+          ...search,
+          { $facet: { items: pageStages, count: [{ $count: 'total' }] } },
+        ]);
+        items = result?.items ?? [];
+        total = result?.count[0]?.total ?? 0;
+      } else {
+        items = await records().aggregate<ContactView>(where, [...pageStages, ...companyJoin()]);
+        total = await records().count(where);
+      }
       res.json({ items, total, page, pageSize });
     }),
   );
@@ -131,20 +136,18 @@ export function contactsRouter(db: Db) {
     '/export.csv',
     requirePermission('data:read'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
-      const rows = await db
-        .select(columns)
-        .from(contacts)
-        .leftJoin(companies, eq(companies.id, contacts.companyId))
-        .where(eq(contacts.workspaceId, workspaceId))
-        .orderBy(asc(contacts.createdAt), contacts.id)
-        .limit(EXPORT_LIMIT);
+      const db = tenantDb();
+      const { userId } = ctx(req);
+      const rows = await records().aggregate<ContactView>({}, [
+        { $sort: { createdAt: 1, id: 1 } },
+        { $limit: EXPORT_LIMIT },
+        ...companyJoin(),
+      ]);
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'contact.exported',
         entityType: 'workspace',
-        entityId: workspaceId,
+        entityId: db.id,
         metadata: { rows: rows.length },
       });
       sendCsv(
@@ -182,7 +185,8 @@ export function contactsRouter(db: Db) {
     '/import',
     requirePermission('data:write'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
+      const db = tenantDb();
+      const { userId } = ctx(req);
       // cheap length check BEFORE validation: zod collects an issue per bad element, so a huge
       // array of junk would otherwise cost a lot of memory (GHSA-mrhx-c7xc-m3w5)
       const incoming: unknown = (req.body as { rows?: unknown } | undefined)?.rows;
@@ -194,15 +198,15 @@ export function contactsRouter(db: Db) {
         );
       }
       const { rows, duplicates, dryRun } = importContactsSchema.parse(req.body);
-      const result = await importContacts(db, userId, { workspaceId, rows, duplicates, dryRun });
+      const result = await importContacts(db, userId, { rows, duplicates, dryRun });
+      if (dryRun) res.locals.rollbackWorkspace = true;
       if (!dryRun) {
         // counts only: never row contents
         await audit(db, {
-          workspaceId,
           actorId: userId,
           action: 'contact.imported',
           entityType: 'workspace',
-          entityId: workspaceId,
+          entityId: db.id,
           metadata: {
             created: result.created,
             updated: result.updated,
@@ -220,30 +224,31 @@ export function contactsRouter(db: Db) {
     '/',
     requirePermission('data:write'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
+      const db = tenantDb();
+      const { userId } = ctx(req);
       const input = createContactSchema.parse(req.body);
-      await assertCompany(workspaceId, input.companyId);
-      if (input.email) await assertEmailFree(workspaceId, input.email);
+      await assertCompany(input.companyId);
+      if (input.email) await assertEmailFree(input.email);
       let created;
       try {
-        created = one(
-          await db
-            .insert(contacts)
-            .values({ ...input, workspaceId, createdBy: userId })
-            .returning({ id: contacts.id }),
-        );
+        created = await records().insert({
+          ...newUpdatedRecord(),
+          ...input,
+          emailKey: input.email?.toLowerCase() ?? null,
+          workspaceId: db.id,
+          createdBy: userId,
+        });
       } catch (err) {
         if (isUniqueViolation(err)) throw duplicate();
         throw err;
       }
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'contact.created',
         entityType: 'contact',
         entityId: created.id,
       });
-      res.status(201).json({ contact: await get(workspaceId, created.id) });
+      res.status(201).json({ contact: await get(created.id) });
     }),
   );
 
@@ -251,8 +256,7 @@ export function contactsRouter(db: Db) {
     '/:id',
     requirePermission('data:read'),
     wrap(async (req, res) => {
-      const { workspaceId } = ctx(req);
-      const contact = await get(workspaceId, uuid.parse(req.params['id']));
+      const contact = await get(recordIdSchema.parse(req.params['id']));
       if (!contact) throw new AppError(404, 'Contact not found', 'not_found');
       res.json({ contact });
     }),
@@ -262,35 +266,38 @@ export function contactsRouter(db: Db) {
     '/:id',
     requirePermission('data:write'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
-      const id = uuid.parse(req.params['id']);
+      const db = tenantDb();
+      const { userId } = ctx(req);
+      const id = recordIdSchema.parse(req.params['id']);
       const input = updateContactSchema.parse(req.body);
       if (Object.values(input).every((v) => v === undefined)) {
         throw new AppError(400, 'Nothing to update', 'empty_update');
       }
-      await assertCompany(workspaceId, input.companyId);
-      if (input.email) await assertEmailFree(workspaceId, input.email, id);
+      await assertCompany(input.companyId);
+      if (input.email) await assertEmailFree(input.email, id);
       let updated;
       try {
-        updated = await db
-          .update(contacts)
-          .set({ ...input, updatedAt: new Date() })
-          .where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.id, id)))
-          .returning({ id: contacts.id });
+        updated = await records().update(
+          { id },
+          {
+            ...input,
+            ...(input.email !== undefined ? { emailKey: input.email?.toLowerCase() ?? null } : {}),
+            updatedAt: new Date(),
+          },
+        );
       } catch (err) {
         if (isUniqueViolation(err)) throw duplicate();
         throw err;
       }
-      if (updated.length === 0) throw new AppError(404, 'Contact not found', 'not_found');
+      if (updated.matchedCount === 0) throw new AppError(404, 'Contact not found', 'not_found');
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'contact.updated',
         entityType: 'contact',
         entityId: id,
         metadata: { fields: Object.keys(input) },
       });
-      res.json({ contact: await get(workspaceId, id) });
+      res.json({ contact: await get(id) });
     }),
   );
 
@@ -298,15 +305,14 @@ export function contactsRouter(db: Db) {
     '/:id',
     requirePermission('data:delete'),
     wrap(async (req, res) => {
-      const { workspaceId, userId } = ctx(req);
-      const id = uuid.parse(req.params['id']);
-      const deleted = await db
-        .delete(contacts)
-        .where(and(eq(contacts.workspaceId, workspaceId), eq(contacts.id, id)))
-        .returning({ id: contacts.id });
-      if (deleted.length === 0) throw new AppError(404, 'Contact not found', 'not_found');
+      const db = tenantDb();
+      const { userId } = ctx(req);
+      const id = recordIdSchema.parse(req.params['id']);
+      const deleted = await records().delete({ id });
+      if (!deleted.deletedCount) throw new AppError(404, 'Contact not found', 'not_found');
+      await db.records('deals').updateMany({ contactId: id }, { contactId: null });
+      await db.records('activities').deleteMany({ contactId: id });
       await audit(db, {
-        workspaceId,
         actorId: userId,
         action: 'contact.deleted',
         entityType: 'contact',

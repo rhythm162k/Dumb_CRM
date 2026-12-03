@@ -1,7 +1,5 @@
-import { eq } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { contacts } from '../src/db/schema';
-import { addMember, buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { addMember, buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -82,7 +80,7 @@ describe('companies', () => {
     ).body.contact;
 
     expect((await a.agent.delete(url(a, `/${acme.id}`))).status).toBe(204);
-    const [row] = await db.select().from(contacts).where(eq(contacts.id, contact.id));
+    const [row] = await collection('contacts').find({ id: contact.id }).toArray();
     expect(row?.companyId).toBeNull();
   });
 

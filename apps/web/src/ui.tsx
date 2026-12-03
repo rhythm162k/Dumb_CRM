@@ -273,15 +273,6 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   );
 }
 
-// ---------- card ----------
-
-/** Surface with a soft shadow. `interactive` adds the hover raise for clickable cards. */
-export function Card({ interactive, children }: { interactive?: boolean; children: ReactNode }) {
-  return (
-    <div className={interactive ? 'ui-card ui-card--interactive' : 'ui-card'}>{children}</div>
-  );
-}
-
 // ---------- skeleton (first-load placeholders) ----------
 
 /** One grey placeholder (a line by default). Give it the size of what it stands in for. */

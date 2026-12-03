@@ -1,21 +1,22 @@
-import { sql } from 'drizzle-orm';
 import request from 'supertest';
 import type { Express } from 'express';
 import type { WorkspaceRole } from '@crm/shared';
 import { createApp } from '../src/app';
 import { loadConfig } from '../src/config';
 import { createDb } from '../src/db/client';
-import { workspaceMembers } from '../src/db/schema';
+import type { Collections } from '../src/db/schema';
 import { MemoryEmailService } from '../src/services/email';
 import type { GoogleClient } from '../src/services/google';
-import { TEST_DATABASE_URL } from './env';
+import { TEST_MONGODB_DB, TEST_MONGODB_URI } from './env';
 
-const { db, pool } = createDb(TEST_DATABASE_URL);
-export { db };
+export const db = createDb(TEST_MONGODB_URI, TEST_MONGODB_DB);
+export const collection = <K extends keyof Collections>(name: K) =>
+  db.mongo.collection<Collections[K]>(name);
 
-export const baseEnv = {
+const baseEnv = {
   NODE_ENV: 'test',
-  DATABASE_URL: TEST_DATABASE_URL,
+  MONGODB_URI: TEST_MONGODB_URI,
+  MONGODB_DB: TEST_MONGODB_DB,
   JWT_ACCESS_SECRET: 'test-secret-test-secret-test-secret-1234',
   BCRYPT_COST: '4', // fast hashes in tests
   AUTH_RATE_LIMIT_MAX: '1000',
@@ -29,12 +30,11 @@ export function buildApp(opts: { google?: GoogleClient; env?: Record<string, str
 }
 
 export async function resetDb() {
-  await db.execute(
-    sql`truncate table audit_logs, activities, deals, contacts, companies, email_tokens, refresh_tokens, workspace_members, workspaces, users restart identity cascade`,
-  );
+  const names = await db.mongo.listCollections({}, { nameOnly: true }).toArray();
+  for (const { name } of names) await db.mongo.collection(name).deleteMany({});
 }
 
-export const closeDb = () => pool.end();
+export const closeDb = () => db.client.close();
 
 export const strongPassword = 'correct-horse-battery';
 let counter = 0;
@@ -54,7 +54,9 @@ export async function signUp(app: Express, overrides: Record<string, unknown> = 
 }
 
 export async function addMember(workspaceId: string, userId: string, role: WorkspaceRole) {
-  await db.insert(workspaceMembers).values({ workspaceId, userId, role });
+  await db
+    .records('workspace_members')
+    .insert({ workspaceId, userId, role, createdAt: new Date() });
 }
 
 /** "name=value" pairs from a response's Set-Cookie headers. */

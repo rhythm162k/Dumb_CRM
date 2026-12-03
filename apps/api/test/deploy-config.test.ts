@@ -2,10 +2,10 @@ import request from 'supertest';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createApp } from '../src/app';
 import { loadConfig } from '../src/config';
-import { connectionOptions, createDb, sslFromEnv, type Db } from '../src/db/client';
+import { type Db } from '../src/db/client';
 import { ConsoleEmailService, MemoryEmailService } from '../src/services/email';
 
-const env = { DATABASE_URL: 'postgresql://x', JWT_ACCESS_SECRET: 'x'.repeat(40) };
+const env = { MONGODB_URI: 'mongodb://localhost', JWT_ACCESS_SECRET: 'x'.repeat(40) };
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -14,7 +14,7 @@ describe('deployment settings', () => {
     const c = loadConfig(env);
     expect(c).toMatchObject({
       TRUST_PROXY: 1,
-      DATABASE_SSL: 'off',
+      MONGODB_DB: 'crm',
       DB_POOL_MAX: 10,
       DEBUG_CLIENT_IP: false,
     });
@@ -24,61 +24,21 @@ describe('deployment settings', () => {
     const c = loadConfig({
       ...env,
       TRUST_PROXY: '2',
-      DATABASE_SSL: 'require',
+      MONGODB_DB: 'crm_preview',
       DB_POOL_MAX: '5',
       DEBUG_CLIENT_IP: 'true',
     });
     expect(c).toMatchObject({
       TRUST_PROXY: 2,
-      DATABASE_SSL: 'require',
+      MONGODB_DB: 'crm_preview',
       DB_POOL_MAX: 5,
       DEBUG_CLIENT_IP: true,
     });
-    expect(() => loadConfig({ ...env, DATABASE_SSL: 'maybe' })).toThrow(/DATABASE_SSL/);
+    expect(() => loadConfig({ ...env, MONGODB_URI: 'postgresql://localhost/crm' })).toThrow(
+      /MONGODB_URI/,
+    );
     expect(() => loadConfig({ ...env, TRUST_PROXY: '9' })).toThrow(/TRUST_PROXY/);
     expect(() => loadConfig({ ...env, DB_POOL_MAX: '0' })).toThrow(/DB_POOL_MAX/);
-  });
-});
-
-describe('database connection options', () => {
-  const url =
-    'postgresql://postgres.abc:p%40ss%23word@aws-0-eu.pooler.supabase.com:6543/postgres?sslmode=require&uselibpqcompat=true&application_name=kin';
-
-  it('leaves the URL alone when TLS is off', () => {
-    expect(connectionOptions(url, 'off')).toEqual({ connectionString: url });
-  });
-
-  it('require: encrypts without verifying, and drops URL ssl parameters that would override it', () => {
-    const o = connectionOptions(url, 'require');
-    expect(o.ssl).toEqual({ rejectUnauthorized: false });
-    const parsed = new URL(o.connectionString ?? '');
-    expect(parsed.searchParams.has('sslmode')).toBe(false);
-    expect(parsed.searchParams.has('uselibpqcompat')).toBe(false);
-    expect(parsed.searchParams.get('application_name')).toBe('kin');
-    expect(parsed.username).toBe('postgres.abc');
-    expect(parsed.password).toBe('p%40ss%23word');
-    expect(parsed.host).toBe('aws-0-eu.pooler.supabase.com:6543');
-    expect(parsed.pathname).toBe('/postgres');
-  });
-
-  it('verify: full certificate verification', () => {
-    expect(connectionOptions(url, 'verify').ssl).toBe(true);
-  });
-
-  it('reads the mode from an environment value', () => {
-    expect(sslFromEnv('require')).toBe('require');
-    expect(sslFromEnv('verify')).toBe('verify');
-    expect(sslFromEnv('anything else')).toBe('off');
-    expect(sslFromEnv(undefined)).toBe('off');
-  });
-
-  it('survives an idle connection error instead of crashing the process', async () => {
-    vi.spyOn(console, 'error').mockImplementation(() => undefined);
-    const { pool } = createDb('postgresql://u:p@127.0.0.1:1/none');
-    expect(() =>
-      pool.emit('error', new Error('terminating connection due to administrator command')),
-    ).not.toThrow();
-    await pool.end();
   });
 });
 

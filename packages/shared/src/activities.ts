@@ -1,10 +1,8 @@
 import { z } from 'zod';
 import { ACTIVITY_TYPES } from './constants';
+import { recordIdSchema } from './schemas';
 
-// any 8-4-4-4-12 hex string, as with zod 3's `.uuid()` (the column is a Postgres uuid)
-const uuid = z.guid();
-
-const uuidOrNull = uuid.nullish().transform((v) => v ?? null);
+const uuidOrNull = recordIdSchema.nullish().transform((v) => v ?? null);
 
 const isoDate = z.iso.datetime({ offset: true, error: 'Enter a valid date' });
 
@@ -37,8 +35,8 @@ export const updateActivitySchema = z.object({
 });
 
 export const listActivitiesQuery = z.object({
-  contactId: uuid.optional(),
-  dealId: uuid.optional(),
+  contactId: recordIdSchema.optional(),
+  dealId: recordIdSchema.optional(),
   type: z.enum(ACTIVITY_TYPES).optional(),
   // tasks only: "open" = not completed yet, "done" = completed
   status: z.enum(['open', 'done']).optional(),

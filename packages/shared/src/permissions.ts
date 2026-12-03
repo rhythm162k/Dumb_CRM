@@ -1,4 +1,4 @@
-import type { WorkspaceRole } from './index';
+import type { WorkspaceRole } from './constants';
 
 export const PERMISSIONS = [
   'data:read',

@@ -1,8 +1,6 @@
-import { eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { auditLogs, contacts } from '../src/db/schema';
-import { addMember, buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { addMember, buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -89,7 +87,7 @@ describe('creating contacts', () => {
     const { app } = buildApp();
     const a = await signUp(app);
     const res = await create(a, { email: 'ada@example.com' });
-    const logs = await db.select().from(auditLogs).where(eq(auditLogs.action, 'contact.created'));
+    const logs = await collection('audit_logs').find({ action: 'contact.created' }).toArray();
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({
       workspaceId: a.workspaceId,
@@ -124,7 +122,7 @@ describe('tenant isolation', () => {
     ).toBe(404);
     expect((await b.agent.delete(url(b, `/${contact.id}`))).status).toBe(404);
 
-    const [row] = await db.select().from(contacts).where(eq(contacts.id, contact.id));
+    const [row] = await collection('contacts').find({ id: contact.id }).toArray();
     expect(row?.firstName).toBe('Ada');
   });
 
@@ -263,7 +261,7 @@ describe('updating and deleting', () => {
     expect((await a.agent.delete(url(a, `/${id}`))).status).toBe(204);
     expect((await a.agent.get(url(a, `/${id}`))).status).toBe(404);
     expect(
-      await db.select().from(auditLogs).where(eq(auditLogs.action, 'contact.deleted')),
+      await collection('audit_logs').find({ action: 'contact.deleted' }).toArray(),
     ).toHaveLength(1);
   });
 });

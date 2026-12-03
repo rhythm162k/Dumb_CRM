@@ -11,10 +11,12 @@ const schema = z
   .object({
     NODE_ENV: z.enum(['development', 'test', 'production']).default('development'),
     PORT: z.coerce.number().int().positive().default(4000),
-    DATABASE_URL: z.string().min(1, 'DATABASE_URL is required'),
+    MONGODB_URI: z.string().regex(/^mongodb(?:\+srv)?:\/\//, 'Use a MongoDB connection URI'),
+    MONGODB_DB: z
+      .string()
+      .regex(/^[a-zA-Z0-9_-]{1,63}$/)
+      .default('crm'),
     WEB_ORIGIN: z.url().default('http://localhost:5173'),
-    // Supabase and most hosted databases need TLS: 'require' (encrypted) or 'verify' (also checks the certificate)
-    DATABASE_SSL: z.enum(['off', 'require', 'verify']).default('off'),
     DB_POOL_MAX: z.coerce.number().int().min(1).max(50).default(10),
     // how many reverse proxies sit in front of the API; decides which client IP rate limits use
     // a number of proxies (0 to 5), or `render` to trust Render's network and Cloudflare by address

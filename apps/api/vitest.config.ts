@@ -7,11 +7,12 @@ export default defineConfig({
     globalSetup: ['./test/global-setup.ts'],
     fileParallelism: false, // tests share one database
     hookTimeout: 30_000,
+    testTimeout: 30_000, // round trips to Docker can take longer on shared CI runners
     coverage: {
       provider: 'v8',
       reporter: ['text', 'html', 'lcov'],
       include: ['src/**/*.ts'],
-      exclude: ['src/server.ts', 'src/db/migrate.ts', 'src/**/*.d.ts'],
+      exclude: ['src/server.ts', 'src/**/*.d.ts'],
       reportsDirectory: './coverage',
     },
   },

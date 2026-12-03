@@ -1,27 +1,16 @@
-import path from 'node:path';
-import { migrate } from 'drizzle-orm/node-postgres/migrator';
-import { Client } from 'pg';
-import { createDb } from '../src/db/client';
-import { TEST_DATABASE_URL } from './env';
+import { createDb, initializeDb } from '../src/db/client';
+import { TEST_MONGODB_DB, TEST_MONGODB_URI } from './env';
 
-/** Creates the test database if needed and applies migrations. Refuses non "_test" databases. */
 export default async function setup() {
-  const dbName = new URL(TEST_DATABASE_URL).pathname.slice(1);
-  if (!dbName.endsWith('_test')) {
+  const db = createDb(TEST_MONGODB_URI, TEST_MONGODB_DB);
+  try {
+    await initializeDb(db);
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
     throw new Error(
-      `Refusing to run tests against "${dbName}": the database name must end with _test`,
+      'MongoDB test setup failed. Start the Compose db service or set TEST_MONGODB_URI. ' + reason,
     );
+  } finally {
+    await db.client.close();
   }
-
-  const admin = new URL(TEST_DATABASE_URL);
-  admin.pathname = '/postgres';
-  const client = new Client({ connectionString: admin.toString() });
-  await client.connect();
-  const exists = await client.query('select 1 from pg_database where datname = $1', [dbName]);
-  if (exists.rowCount === 0) await client.query(`create database "${dbName}"`);
-  await client.end();
-
-  const { db, pool } = createDb(TEST_DATABASE_URL);
-  await migrate(db, { migrationsFolder: path.resolve(process.cwd(), 'drizzle') });
-  await pool.end();
 }

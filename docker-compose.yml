@@ -1,17 +1,25 @@
 services:
   db:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_USER: crm
-      POSTGRES_PASSWORD: crm
-      POSTGRES_DB: crm
-    ports: ['5433:5432']
-    volumes: [pgdata:/var/lib/postgresql/data]
+    image: mongo:8.0
+    command: ['mongod', '--replSet', 'crm', '--bind_ip_all']
+    ports: ['127.0.0.1:27017:27017']
+    volumes: [mongodata:/data/db]
     healthcheck:
-      test: ['CMD-SHELL', 'pg_isready -U crm']
-      interval: 5s
-      timeout: 3s
-      retries: 10
+      test:
+        - CMD
+        - mongosh
+        - --quiet
+        - --eval
+        - |
+          const status = db.adminCommand({ hello: 1 });
+          if (!status.setName) {
+            try { rs.initiate({ _id: 'crm', members: [{ _id: 0, host: 'db:27017' }] }); }
+            catch (error) { if (error.codeName !== 'AlreadyInitialized') throw error; }
+          }
+          quit(status.isWritablePrimary && status.setName === 'crm' ? 0 : 1);
+      interval: 3s
+      timeout: 5s
+      retries: 20
 
   api:
     profiles: ['full']
@@ -19,14 +27,15 @@ services:
       context: .
       dockerfile: apps/api/Dockerfile
     environment:
-      NODE_ENV: production
+      NODE_ENV: development
       PORT: 4000
-      DATABASE_URL: postgresql://crm:crm@db:5432/crm
+      MONGODB_URI: mongodb://db:27017/?replicaSet=crm
+      MONGODB_DB: crm
       WEB_ORIGIN: http://localhost:5173
-      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:?set JWT_ACCESS_SECRET in .env}
-    ports: ['4000:4000']
+      JWT_ACCESS_SECRET: ${JWT_ACCESS_SECRET:-local-only-crm-development-key-change-me}
+    ports: ['127.0.0.1:4000:4000']
     depends_on:
       db: { condition: service_healthy }
 
 volumes:
-  pgdata:
+  mongodata:

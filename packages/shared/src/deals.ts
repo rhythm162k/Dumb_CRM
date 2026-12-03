@@ -1,13 +1,11 @@
 import { z } from 'zod';
+import { recordIdSchema } from './schemas';
 import { DEAL_STAGES } from './constants';
 
 // Zod 4: the field schemas describe a value that is present; create adds `.default(...)`, update
 // uses `.partial()` (see the note at the top of crm.ts for why defaults must stay out of the fields).
 
-// any 8-4-4-4-12 hex string, as with zod 3's `.uuid()` (the column is a Postgres uuid)
-const uuid = z.guid();
-
-// 'YYYY-MM-DD' or empty; stored in a Postgres `date` column
+// Keep close dates date-only, without a timezone.
 const closeDate = z
   .string()
   .trim()
@@ -34,8 +32,8 @@ const dealFields = {
     .toUpperCase()
     .regex(/^[A-Z]{3}$/, 'Use a 3-letter currency code'),
   stage: z.enum(DEAL_STAGES),
-  contactId: uuid.nullable(),
-  companyId: uuid.nullable(),
+  contactId: recordIdSchema.nullable(),
+  companyId: recordIdSchema.nullable(),
   expectedCloseDate: closeDate,
 };
 

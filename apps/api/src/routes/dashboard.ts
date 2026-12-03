@@ -1,10 +1,10 @@
-import { Router } from 'express';
-import { and, asc, eq, isNull, lt, sql } from 'drizzle-orm';
-import { CLOSED_DEAL_STAGES, DEAL_STAGES, type DealStage } from '@crm/shared';
 import type { Db } from '../db/client';
-import { activities, contacts, deals } from '../db/schema';
-import { wrap } from '../lib/async';
-import { ctx } from '../lib/ctx';
+import { Router } from 'express';
+import { CLOSED_DEAL_STAGES, DEAL_STAGES, type DealStage } from '@crm/shared';
+import type { Filter } from 'mongodb';
+import type { Activity } from '../db/schema';
+import { joinedContactName } from '../lib/db';
+import { tenantDb, tenantHandler } from '../lib/tenant';
 import { requirePermission } from '../middleware/auth';
 
 const OVERDUE_LIMIT = 5;
@@ -17,65 +17,54 @@ interface Money {
 
 /** Adds amounts per currency: deals in different currencies are never summed together. */
 function addMoney(totals: Map<string, number>, currency: string, value: number) {
-  totals.set(currency, Math.round(((totals.get(currency) ?? 0) + value) * 100) / 100);
+  totals.set(currency, (totals.get(currency) ?? 0) + value);
 }
 const toList = (totals: Map<string, number>): Money[] =>
-  [...totals].map(([currency, value]) => ({ currency, value })).sort((a, b) => a.currency.localeCompare(b.currency));
+  [...totals]
+    .map(([currency, value]) => ({ currency, value: value / 100 }))
+    .sort((a, b) => a.currency.localeCompare(b.currency));
 
-export function dashboardRouter(db: Db) {
+export function dashboardRouter(database: Db) {
   const r = Router();
+  const wrap = tenantHandler(database);
 
   // everything the home page needs in one request: open pipeline, deals per stage, overdue tasks
   r.get(
     '/',
     requirePermission('data:read'),
-    wrap(async (req, res) => {
-      const { workspaceId } = ctx(req);
+    wrap(async (_req, res) => {
+      const db = tenantDb();
 
-      const overdue = and(
-        eq(activities.workspaceId, workspaceId),
-        eq(activities.type, 'task'),
-        isNull(activities.completedAt),
-        lt(activities.dueAt, new Date()),
-      );
-
-      // One request = one transaction = one database connection, and a connection can only run one
-      // query at a time (pg warns about concurrent queries), so these run one after another.
-      const dealRows = await db
-        .select({
-          stage: deals.stage,
-          currency: deals.currency,
-          count: sql<number>`count(*)::int`,
-          value: sql<string>`coalesce(sum(${deals.value}), 0)::text`,
-        })
-        .from(deals)
-        .where(eq(deals.workspaceId, workspaceId))
-        .groupBy(deals.stage, deals.currency);
-
-      const [overdueCount] = await db
-        .select({ n: sql<number>`count(*)::int` })
-        .from(activities)
-        .where(overdue);
-
-      const overdueItems = await db
-        .select({
-          id: activities.id,
-          content: activities.content,
-          dueAt: activities.dueAt,
-          contactId: activities.contactId,
-          contactName: sql<string | null>`nullif(concat_ws(' ', ${contacts.firstName}, ${contacts.lastName}), '')`,
-          dealId: activities.dealId,
-          dealTitle: deals.title,
-        })
-        .from(activities)
-        .leftJoin(
-          contacts,
-          and(eq(contacts.id, activities.contactId), eq(contacts.workspaceId, activities.workspaceId)),
-        )
-        .leftJoin(deals, and(eq(deals.id, activities.dealId), eq(deals.workspaceId, activities.workspaceId)))
-        .where(overdue)
-        .orderBy(asc(activities.dueAt), asc(activities.id))
-        .limit(OVERDUE_LIMIT);
+      const overdue: Filter<Activity> = {
+        type: 'task',
+        completedAt: null,
+        dueAt: { $lt: new Date() },
+      };
+      const dealRows = await db.records('deals').aggregate<{
+        _id: { stage: DealStage; currency: string };
+        count: number;
+        cents: number;
+      }>({}, [{ $group: { _id: { stage: '$stage', currency: '$currency' }, count: { $sum: 1 }, cents: { $sum: '$value' } } }]);
+      const activities = db.records('activities');
+      const overdueCount = await activities.count(overdue);
+      const overdueItems = await activities.aggregate(overdue, [
+        { $sort: { dueAt: 1, id: 1 } },
+        { $limit: OVERDUE_LIMIT },
+        db.lookup('contacts', 'contactId', 'contact', { firstName: 1, lastName: 1 }),
+        db.lookup('deals', 'dealId', 'deal', { title: 1 }),
+        {
+          $project: {
+            _id: 0,
+            id: 1,
+            content: 1,
+            dueAt: 1,
+            contactId: 1,
+            dealId: 1,
+            contactName: joinedContactName,
+            dealTitle: { $ifNull: [{ $first: '$deal.title' }, null] },
+          },
+        },
+      ]);
 
       const openTotals = new Map<string, number>();
       let openCount = 0;
@@ -83,10 +72,10 @@ export function dashboardRouter(db: Db) {
         const totals = new Map<string, number>();
         let count = 0;
         for (const row of dealRows) {
-          if (row.stage !== stage) continue;
+          if (row._id.stage !== stage) continue;
           count += row.count;
-          addMoney(totals, row.currency, Number(row.value));
-          if (!isClosed(stage)) addMoney(openTotals, row.currency, Number(row.value));
+          addMoney(totals, row._id.currency, row.cents);
+          if (!isClosed(stage)) addMoney(openTotals, row._id.currency, row.cents);
         }
         if (!isClosed(stage)) openCount += count;
         return { stage, count, totals: toList(totals) };
@@ -95,7 +84,7 @@ export function dashboardRouter(db: Db) {
       res.json({
         openDeals: { count: openCount, totals: toList(openTotals) },
         stages,
-        overdueTasks: { count: overdueCount?.n ?? 0, items: overdueItems },
+        overdueTasks: { count: overdueCount, items: overdueItems },
       });
     }),
   );

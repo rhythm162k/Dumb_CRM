@@ -1,126 +1,101 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
-import type { Response, RequestHandler } from 'express';
-import { sql } from 'drizzle-orm';
-import type { Db } from '../db/client';
+import type { Request, RequestHandler, Response } from 'express';
+import { WorkspaceDb, type Db } from '../db/client';
 import { AppError } from '../middleware/errors';
 
-/**
- * Row-level security plumbing.
- *
- * Every request to /api/workspaces/:workspaceId/<tenant data> runs inside ONE database
- * transaction that first switches to the restricted role `kin_app` and sets `app.workspace_id`.
- * Postgres policies (migration 0001) then only show and accept rows of that workspace, even if a
- * query forgets its own `workspace_id` filter. The app-level filters stay as the first layer.
- *
- * Routers get `scopedDb(db)`: a stand-in that forwards every call to the current request's
- * transaction and refuses to work outside one (fail closed).
- */
-export const TENANT_ROLE = 'kin_app';
+const current = new AsyncLocalStorage<WorkspaceDb>();
 
-type Tx = Parameters<Parameters<Db['transaction']>[0]>[0];
-const current = new AsyncLocalStorage<Tx>();
-
-/** Runs `fn` so that `scopedDb` calls inside it use `tx`. */
-export const withTenantTx = <T>(tx: Tx, fn: () => T): T => current.run(tx, fn);
-
-export function scopedDb(db: Db): Db {
-  return new Proxy(db, {
-    get(_target, prop) {
-      const tx = current.getStore();
-      if (!tx) throw new Error('Tenant data was used outside a workspace scope');
-      const value: unknown = Reflect.get(tx, prop);
-      return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(tx) : value;
-    },
-  });
+export function tenantDb(): WorkspaceDb {
+  const db = current.getStore();
+  if (!db) throw new Error('Tenant data was used outside a workspace scope');
+  return db;
 }
 
-class Abort extends Error {}
-
-/**
- * Opens a transaction scoped to one workspace and keeps it open until `finish` is called.
- * `finish(true)` commits, `finish(false)` rolls back; calling it again returns the same result.
- */
-export async function openTenantScope(db: Db, workspaceId: string) {
-  let decide!: (commit: boolean) => void;
-  const decision = new Promise<boolean>((resolve) => {
-    decide = resolve;
-  });
-  let ready!: (tx: Tx) => void;
-  let failed!: (err: unknown) => void;
-  const started = new Promise<Tx>((resolve, reject) => {
-    ready = resolve;
-    failed = reject;
-  });
-
-  const done = db
-    .transaction(async (tx) => {
-      try {
-        await tx.execute(sql.raw(`set local role ${TENANT_ROLE}`));
-        await tx.execute(sql`select set_config('app.workspace_id', ${workspaceId}, true)`);
-        // a stuck query must not hold a pooled connection (and so the whole API) forever
-        await tx.execute(sql.raw(`set local statement_timeout = '30s'`));
-      } catch (err) {
-        failed(err);
-        throw err;
-      }
-      ready(tx);
-      if (!(await decision)) throw new Abort();
-    })
-    .then(
-      () => undefined,
-      (err: unknown) => {
-        if (!(err instanceof Abort)) throw err;
+export function workspaceTransaction<T>(
+  db: Db,
+  workspaceId: string,
+  write: boolean,
+  run: (scope: WorkspaceDb) => Promise<T>,
+): Promise<T> {
+  return db.client.withSession((session) =>
+    session.withTransaction(
+      async () => {
+        if (write) {
+          // Serialize writes before checking links, uniqueness, or deal order.
+          const lock = await db.mongo
+            .collection('workspaces')
+            .updateOne({ id: workspaceId }, { $inc: { writeVersion: 1 } }, { session });
+          if (!lock.matchedCount) throw new AppError(404, 'Workspace not found', 'not_found');
+        }
+        const scope = new WorkspaceDb(db.mongo, workspaceId, session);
+        return current.run(scope, () => run(scope));
       },
-    );
-  done.catch(failed); // a failure before the scope was ready must not hang the request
-
-  const tx = await started;
-  let finishing: Promise<void> | undefined;
-  const finish = (commit: boolean) => {
-    if (!finishing) {
-      decide(commit);
-      finishing = done;
-    }
-    return finishing;
-  };
-  return { tx, finish };
+      { readConcern: { level: 'snapshot' }, writeConcern: { w: 'majority' } },
+    ),
+  );
 }
 
-const internalError = JSON.stringify({
-  error: { code: 'internal_error', message: 'Something went wrong' },
-});
+class PreviewRollback extends Error {}
 
 /**
- * Place after requireMember. Opens the scoped transaction, then holds the response back until the
- * transaction is finished: committed for status < 400, rolled back for errors. That way a client
- * never sees a success before its data is committed, and a failed request leaves nothing behind.
+ * Routes return a single JSON or CSV response. Buffer its end until MongoDB commits. If MongoDB
+ * retries a transient transaction, rerun the handler with its original headers and status.
  */
-export const tenantScope =
-  (db: Db): RequestHandler =>
-  (req, res, next) => {
-    const workspaceId = req.workspace?.id;
-    if (!workspaceId) {
-      next(new AppError(401, 'Sign in required', 'unauthorized'));
-      return;
-    }
-    openTenantScope(db, workspaceId).then(({ tx, finish }) => {
-      const end = res.end.bind(res) as (...args: unknown[]) => Response;
+export function tenantHandler(db: Db) {
+  return (handle: (req: Request, res: Response) => Promise<unknown>): RequestHandler =>
+    (req, res, next) => {
+      const workspaceId = req.workspace?.id;
+      if (!workspaceId) {
+        next(new AppError(401, 'Sign in required', 'unauthorized'));
+        return;
+      }
+      const readOnly = ['GET', 'HEAD', 'OPTIONS'].includes(req.method);
+      const write = !readOnly || /\/export\.csv\/?$/i.test(req.path);
+      const originalEnd = res.end;
+      const end = originalEnd.bind(res) as (...args: unknown[]) => Response;
+      const headers = res.getHeaders();
+      const status = res.statusCode;
+      const statusMessage = res.statusMessage;
+      let body: unknown[] | undefined;
+
+      function resetResponse() {
+        for (const name of res.getHeaderNames()) res.removeHeader(name);
+        for (const [name, value] of Object.entries(headers)) {
+          if (value !== undefined) res.setHeader(name, value);
+        }
+        res.statusCode = status;
+        res.statusMessage = statusMessage;
+        res.locals.rollbackWorkspace = false;
+        body = undefined;
+      }
+
       res.end = ((...args: unknown[]) => {
-        finish(res.statusCode < 400).then(
-          () => end(...args),
-          (err: unknown) => {
-            console.error(err);
-            res.removeHeader('Content-Length');
-            res.status(500).setHeader('Content-Type', 'application/json; charset=utf-8');
-            end(internalError);
-          },
-        );
+        body = args;
         return res;
       }) as typeof res.end;
-      // client went away before the handler answered: never leave the transaction open
-      res.once('close', () => {
-        finish(false).catch(() => undefined);
-      });
-      withTenantTx(tx, () => next());
-    }, next);
-  };
+
+      workspaceTransaction(db, workspaceId, write, async () => {
+        if (res.destroyed) throw new Error('Client disconnected');
+        resetResponse();
+        await handle(req, res);
+        if (res.destroyed) throw new Error('Client disconnected');
+        if (!body) throw new Error('Workspace handler did not send a response');
+        if (res.locals.rollbackWorkspace) throw new PreviewRollback();
+      })
+        .catch((error: unknown) => {
+          if (!(error instanceof PreviewRollback)) throw error;
+        })
+        .then(
+          () => {
+            res.end = originalEnd;
+            if (!res.destroyed && body) end(...body);
+          },
+          (error: unknown) => {
+            res.end = originalEnd;
+            if (res.destroyed) return;
+            resetResponse();
+            next(error);
+          },
+        );
+    };
+}

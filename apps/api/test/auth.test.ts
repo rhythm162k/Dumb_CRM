@@ -1,13 +1,11 @@
-import { eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
-import { refreshTokens, users, workspaceMembers } from '../src/db/schema';
 import type { GoogleClient } from '../src/services/google';
 import {
   buildApp,
   closeDb,
   cookiePairs,
-  db,
+  collection,
   resetDb,
   signUp,
   strongPassword,
@@ -40,7 +38,7 @@ describe('registration', () => {
   it('stores a bcrypt hash, never the password', async () => {
     const { app } = buildApp();
     const { body } = await signUp(app);
-    const [row] = await db.select().from(users).where(eq(users.email, body.email));
+    const [row] = await collection('users').find({ email: body.email }).toArray();
     expect(row?.passwordHash).toMatch(/^\$2[aby]\$/);
     expect(row?.passwordHash).not.toContain(strongPassword);
   });
@@ -368,7 +366,7 @@ describe('google sign-in', () => {
     const { agent, state } = await startFlow(app);
     const cb = await agent.get(`/api/auth/google/callback?code=abc&state=${state}`);
     expect(cb.headers['location']).toContain('error=google_failed');
-    expect(await db.select().from(users)).toHaveLength(0);
+    expect(await collection('users').find().toArray()).toHaveLength(0);
   });
 
   it('links to an existing account with the same email instead of duplicating it', async () => {
@@ -379,8 +377,8 @@ describe('google sign-in', () => {
 
     const me = await agent.get('/api/auth/me');
     expect(me.body.user.id).toBe(existing.userId);
-    expect(await db.select().from(users)).toHaveLength(1);
-    expect(await db.select().from(workspaceMembers)).toHaveLength(1);
+    expect(await collection('users').find().toArray()).toHaveLength(1);
+    expect(await collection('workspace_members').find().toArray()).toHaveLength(1);
   });
 });
 
@@ -391,7 +389,7 @@ describe('data hygiene', () => {
     const raw = cookiePairs(res)
       .find((c) => c.startsWith('refresh_token='))
       ?.split('=')[1];
-    const rows = await db.select().from(refreshTokens);
+    const rows = await collection('refresh_tokens').find().toArray();
     expect(rows).toHaveLength(1);
     expect(rows[0]?.tokenHash).not.toBe(raw);
   });

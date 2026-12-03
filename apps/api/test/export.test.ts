@@ -1,9 +1,7 @@
-import { and, eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
 import { parseCsv } from '@crm/shared';
-import { auditLogs } from '../src/db/schema';
-import { buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -100,12 +98,9 @@ describe('contacts export', () => {
     expect((await request(app).get(`${base(a)}/contacts/export.csv`)).status).toBe(401);
 
     await a.agent.get(`${base(a)}/contacts/export.csv`);
-    const logs = await db
-      .select()
-      .from(auditLogs)
-      .where(
-        and(eq(auditLogs.workspaceId, a.workspaceId), eq(auditLogs.action, 'contact.exported')),
-      );
+    const logs = await collection('audit_logs')
+      .find({ workspaceId: a.workspaceId, action: 'contact.exported' })
+      .toArray();
     expect(logs).toHaveLength(1);
     expect(logs[0]?.metadata).toEqual({ rows: 1 });
   });

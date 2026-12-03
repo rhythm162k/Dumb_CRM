@@ -8,7 +8,7 @@ import { RENDER_TRUST_PROXY } from '../src/lib/proxy';
 import { applyServerTimeouts } from '../src/lib/server-timeouts';
 import { MemoryEmailService } from '../src/services/email';
 
-const env = { DATABASE_URL: 'postgresql://x', JWT_ACCESS_SECRET: 'x'.repeat(40) };
+const env = { MONGODB_URI: 'mongodb://localhost', JWT_ACCESS_SECRET: 'x'.repeat(40) };
 const make = (checkDb: () => Promise<boolean>) =>
   createApp({ config: loadConfig(env), db: {} as Db, email: new MemoryEmailService(), checkDb });
 

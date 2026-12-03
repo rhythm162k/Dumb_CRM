@@ -7,7 +7,7 @@ import { MemoryEmailService } from '../src/services/email';
 
 const config = loadConfig({
   NODE_ENV: 'test',
-  DATABASE_URL: 'postgresql://x',
+  MONGODB_URI: 'mongodb://localhost',
   JWT_ACCESS_SECRET: 'x'.repeat(40),
 });
 const make = (checkDb: () => Promise<boolean>) =>

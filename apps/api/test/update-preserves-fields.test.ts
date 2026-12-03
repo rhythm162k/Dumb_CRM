@@ -1,7 +1,5 @@
-import { eq } from 'drizzle-orm';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { auditLogs } from '../src/db/schema';
-import { buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -228,7 +226,7 @@ describe('PATCH only changes the fields it sends', () => {
     const contact = (await a.agent.post(url(a, 'contacts')).send({ firstName: 'Ada', tags: ['x'] }))
       .body.contact;
     await a.agent.patch(url(a, `contacts/${contact.id}`)).send({ jobTitle: 'Engineer' });
-    const logs = await db.select().from(auditLogs).where(eq(auditLogs.action, 'contact.updated'));
+    const logs = await collection('audit_logs').find({ action: 'contact.updated' }).toArray();
     expect(logs).toHaveLength(1);
     expect(logs[0]?.metadata).toEqual({ fields: ['jobTitle'] });
   });

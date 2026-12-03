@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { loadConfig } from '../src/config';
 
-const valid = { DATABASE_URL: 'postgresql://x', JWT_ACCESS_SECRET: 'x'.repeat(40) };
+const valid = { MONGODB_URI: 'mongodb://localhost', JWT_ACCESS_SECRET: 'x'.repeat(40) };
 
 describe('loadConfig', () => {
   it('applies defaults', () => {
@@ -12,10 +12,8 @@ describe('loadConfig', () => {
     expect(c.BCRYPT_COST).toBe(12);
   });
 
-  it('throws when DATABASE_URL is missing', () => {
-    expect(() => loadConfig({ JWT_ACCESS_SECRET: valid.JWT_ACCESS_SECRET })).toThrow(
-      /DATABASE_URL/,
-    );
+  it('throws when MONGODB_URI is missing', () => {
+    expect(() => loadConfig({ JWT_ACCESS_SECRET: valid.JWT_ACCESS_SECRET })).toThrow(/MONGODB_URI/);
   });
 
   it('rejects a short JWT secret', () => {

@@ -1,19 +1,15 @@
 import { Router } from 'express';
-import { and, eq } from 'drizzle-orm';
-import { WORKSPACE_ROLES } from '@crm/shared';
+import { recordIdSchema, WORKSPACE_ROLES } from '@crm/shared';
 import { z } from 'zod';
 import type { Config } from '../config';
 import type { Db } from '../db/client';
-import { users, workspaceMembers, workspaces } from '../db/schema';
 import { wrap } from '../lib/async';
-import { one } from '../lib/db';
 import { authenticate, requireMember, requirePermission } from '../middleware/auth';
 import { AppError } from '../middleware/errors';
-import { getMember, listWorkspacesFor } from '../services/workspaces';
+import { createWorkspace, getMember, listWorkspacesFor } from '../services/workspaces';
 
 const createSchema = z.object({ name: z.string().trim().min(1).max(100) });
 const roleSchema = z.object({ role: z.enum(WORKSPACE_ROLES) });
-const uuid = z.guid(); // any 8-4-4-4-12 hex id, like zod 3's .uuid()
 
 export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
   const r = Router();
@@ -30,12 +26,7 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
     '/',
     wrap(async (req, res) => {
       const { name } = createSchema.parse(req.body);
-      const userId = req.userId ?? '';
-      const workspace = await db.transaction(async (tx) => {
-        const ws = one(await tx.insert(workspaces).values({ name }).returning());
-        await tx.insert(workspaceMembers).values({ workspaceId: ws.id, userId, role: 'owner' });
-        return ws;
-      });
+      const workspace = await createWorkspace(db, req.userId ?? '', name);
       res
         .status(201)
         .json({ workspace: { id: workspace.id, name: workspace.name, role: 'owner' } });
@@ -50,12 +41,9 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
     '/',
     wrap(async (req, res) => {
       const ws = req.workspace;
-      const [row] = await db
-        .select({ id: workspaces.id, name: workspaces.name })
-        .from(workspaces)
-        .where(eq(workspaces.id, ws?.id ?? ''))
-        .limit(1);
-      res.json({ workspace: { ...row, role: ws?.role } });
+      const row = await db.records('workspaces').findOne({ id: ws?.id ?? '' });
+      if (!row) throw new AppError(404, 'Workspace not found', 'not_found');
+      res.json({ workspace: { id: row.id, name: row.name, role: ws?.role } });
     }),
   );
 
@@ -64,15 +52,20 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
     requirePermission('data:read'),
     wrap(async (req, res) => {
       const members = await db
-        .select({
-          userId: users.id,
-          name: users.name,
-          email: users.email,
-          role: workspaceMembers.role,
-        })
-        .from(workspaceMembers)
-        .innerJoin(users, eq(users.id, workspaceMembers.userId))
-        .where(eq(workspaceMembers.workspaceId, req.workspace?.id ?? ''));
+        .records('workspace_members')
+        .aggregate({ workspaceId: req.workspace?.id ?? '' }, [
+          {
+            $lookup: {
+              from: 'users',
+              localField: 'userId',
+              foreignField: 'id',
+              as: 'user',
+              pipeline: [{ $project: { _id: 0, name: 1, email: 1 } }],
+            },
+          },
+          { $unwind: '$user' },
+          { $project: { _id: 0, userId: 1, role: 1, name: '$user.name', email: '$user.email' } },
+        ]);
       res.json({ members });
     }),
   );
@@ -82,7 +75,7 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
     requirePermission('members:manage'),
     wrap(async (req, res) => {
       const { role } = roleSchema.parse(req.body);
-      const targetId = uuid.parse(req.params['userId']);
+      const targetId = recordIdSchema.parse(req.params['userId']);
       const actor = req.workspace;
       if (!actor) throw new AppError(404, 'Workspace not found', 'not_found');
 
@@ -96,12 +89,11 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
       if ((target.role === 'owner' || role === 'owner') && actor.role !== 'owner') {
         throw new AppError(403, 'Only an owner can change owner roles', 'forbidden');
       }
-      await db
-        .update(workspaceMembers)
-        .set({ role })
-        .where(
-          and(eq(workspaceMembers.workspaceId, actor.id), eq(workspaceMembers.userId, targetId)),
-        );
+      const updated = await db
+        .records('workspace_members')
+        .update({ workspaceId: actor.id, userId: targetId, role: target.role }, { role });
+      if (!updated.matchedCount)
+        throw new AppError(409, 'Member changed. Try again.', 'member_changed');
       res.json({ member: { userId: targetId, role } });
     }),
   );
@@ -110,7 +102,7 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
     '/members/:userId',
     requirePermission('members:manage'),
     wrap(async (req, res) => {
-      const targetId = uuid.parse(req.params['userId']);
+      const targetId = recordIdSchema.parse(req.params['userId']);
       const actor = req.workspace;
       if (!actor) throw new AppError(404, 'Workspace not found', 'not_found');
 
@@ -122,11 +114,13 @@ export function workspacesRouter({ config, db }: { config: Config; db: Db }) {
       if (target.role === 'owner' && actor.role !== 'owner') {
         throw new AppError(403, 'Only an owner can remove an owner', 'forbidden');
       }
-      await db
-        .delete(workspaceMembers)
-        .where(
-          and(eq(workspaceMembers.workspaceId, actor.id), eq(workspaceMembers.userId, targetId)),
-        );
+      const deleted = await db.records('workspace_members').delete({
+        workspaceId: actor.id,
+        userId: targetId,
+        role: target.role,
+      });
+      if (!deleted.deletedCount)
+        throw new AppError(409, 'Member changed. Try again.', 'member_changed');
       res.status(204).end();
     }),
   );

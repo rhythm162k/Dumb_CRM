@@ -1,8 +1,6 @@
-import { eq } from 'drizzle-orm';
 import request from 'supertest';
 import { afterAll, beforeEach, describe, expect, it } from 'vitest';
-import { auditLogs } from '../src/db/schema';
-import { addMember, buildApp, closeDb, db, resetDb, signUp } from './helpers';
+import { addMember, buildApp, closeDb, collection, resetDb, signUp } from './helpers';
 
 beforeEach(resetDb);
 afterAll(closeDb);
@@ -102,7 +100,7 @@ describe('creating deals', () => {
     const { app } = buildApp();
     const a = await signUp(app);
     const id = (await create(a)).body.deal.id;
-    const logs = await db.select().from(auditLogs).where(eq(auditLogs.action, 'deal.created'));
+    const logs = await collection('audit_logs').find({ action: 'deal.created' }).toArray();
     expect(logs).toHaveLength(1);
     expect(logs[0]).toMatchObject({ entityId: id, workspaceId: a.workspaceId, actorId: a.userId });
   });
@@ -181,9 +179,7 @@ describe('updating, moving and deleting', () => {
     const board = (await a.agent.get(url(a) + '?stage=qualified')).body.items;
     expect(board.map((d: { title: string }) => d.title)).toEqual(['One', 'Mover', 'Two']);
     expect(board.map((d: { id: string }) => d.id)).toEqual([one.id, mover.id, two.id]);
-    expect(
-      await db.select().from(auditLogs).where(eq(auditLogs.action, 'deal.moved')),
-    ).toHaveLength(1);
+    expect(await collection('audit_logs').find({ action: 'deal.moved' }).toArray()).toHaveLength(1);
   });
 
   it('validates moves and returns 404 for unknown ids', async () => {
@@ -210,9 +206,9 @@ describe('updating, moving and deleting', () => {
     const id = (await create(a)).body.deal.id;
     expect((await a.agent.delete(url(a, `/${id}`))).status).toBe(204);
     expect((await a.agent.get(url(a, `/${id}`))).status).toBe(404);
-    expect(
-      await db.select().from(auditLogs).where(eq(auditLogs.action, 'deal.deleted')),
-    ).toHaveLength(1);
+    expect(await collection('audit_logs').find({ action: 'deal.deleted' }).toArray()).toHaveLength(
+      1,
+    );
   });
 });
 

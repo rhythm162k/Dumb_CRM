@@ -1,11 +1,9 @@
-import type { Db } from '../db/client';
-import { auditLogs } from '../db/schema';
+import { newRecord, type WorkspaceDb } from '../db/client';
 
 /** Records who did what. Keep metadata free of personal data (store field names, not values). */
 export async function audit(
-  db: Db,
+  db: WorkspaceDb,
   entry: {
-    workspaceId: string;
     actorId: string;
     action: string;
     entityType: string;
@@ -13,5 +11,7 @@ export async function audit(
     metadata?: Record<string, unknown>;
   },
 ) {
-  await db.insert(auditLogs).values({ ...entry, metadata: entry.metadata ?? null });
+  await db
+    .auditLogs()
+    .insert({ ...newRecord(), ...entry, workspaceId: db.id, metadata: entry.metadata ?? null });
 }

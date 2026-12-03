@@ -18,8 +18,7 @@
     "test": "npm run test --workspaces --if-present",
     "coverage": "npm run coverage --workspaces --if-present",
     "build": "npm run build --workspaces --if-present",
-    "db:generate": "npm run db:generate -w apps/api",
-    "db:migrate": "npm run db:migrate -w apps/api"
+    "db:import-postgres": "npm run db:import-postgres -w apps/api --"
   },
   "devDependencies": {
     "@eslint/js": "^9.17.0",

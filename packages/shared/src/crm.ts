@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import { emailSchema } from './schemas';
+import { emailSchema, recordIdSchema } from './schemas';
 
 /*
  * Zod 4 note (HANDOFF 3f). The field schemas below describe a value that IS present. A missing
@@ -11,10 +11,6 @@ import { emailSchema } from './schemas';
  * wrap: zod 4 still runs those on a missing key, which would reset or null stored data on every
  * PATCH. test/schemas.test.ts and test/update-preserves-fields.test.ts guard this.
  */
-
-// same shape check zod 3's `.uuid()` did: the database column is a Postgres uuid, which takes
-// any 8-4-4-4-12 hex string (zod 4's strict `.uuid()` would also demand version/variant bits)
-const uuid = z.guid();
 
 // '' and null both mean "empty" and are stored as null
 const text = (max: number) =>
@@ -75,7 +71,7 @@ const contactFields = {
   email,
   phone,
   jobTitle: text(150),
-  companyId: uuid.nullable(),
+  companyId: recordIdSchema.nullable(),
   tags,
   notes: text(5000),
 };
@@ -114,7 +110,7 @@ const page = {
 };
 export const listContactsQuery = z.object({
   ...page,
-  companyId: uuid.optional(),
+  companyId: recordIdSchema.optional(),
   tag: z.string().trim().toLowerCase().max(30).optional(),
 });
 export const listCompaniesQuery = z.object(page);

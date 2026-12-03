@@ -133,7 +133,7 @@ for (const file of walk(stylesDir, '.css')) {
   let layer;
   let prefix = null;
   if (path === 'tokens.css') layer = 'tokens';
-  else if (path === 'base.css' || path === 'motion.css') layer = 'base';
+  else if (path === 'base.css') layer = 'base';
   else if (path.startsWith('components/')) {
     layer = 'components';
     prefix = 'ui-';

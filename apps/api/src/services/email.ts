@@ -27,7 +27,7 @@ export class ConsoleEmailService implements EmailService {
   }
 }
 
-export class ResendEmailService implements EmailService {
+class ResendEmailService implements EmailService {
   constructor(
     private readonly apiKey: string,
     private readonly from: string,

@@ -1,22 +1,20 @@
 import bcrypt from 'bcryptjs';
-import { and, eq, gt, isNull, sql } from 'drizzle-orm';
 import type { Config } from '../config';
-import type { Db } from '../db/client';
-import { emailTokens, refreshTokens, users, workspaceMembers, workspaces } from '../db/schema';
-import { isUniqueViolation, one } from '../lib/db';
+import { newRecord, newUpdatedRecord, type Db } from '../db/client';
+import type { EmailToken, User } from '../db/schema';
+import { isUniqueViolation } from '../lib/db';
 import { randomToken, sha256, signAccessToken } from '../lib/tokens';
 import { AppError } from '../middleware/errors';
 import type { EmailService } from './email';
 import { resetPasswordMessage, verifyEmailMessage } from './email';
 import type { GoogleProfile } from './google';
+import { createWorkspace } from './workspaces';
 
 const MAX_FAILED_LOGINS = 5;
 const LOCK_MS = 15 * 60_000;
 const DAY_MS = 86_400_000;
 
-export type UserRow = typeof users.$inferSelect;
-
-export const toPublicUser = (u: UserRow) => ({
+export const toPublicUser = (u: User) => ({
   id: u.id,
   email: u.email,
   name: u.name,
@@ -41,27 +39,22 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
   }) {
     try {
       return await db.transaction(async (tx) => {
-        const user = one(
-          await tx
-            .insert(users)
-            .values({
-              email: input.email,
-              name: input.name,
-              passwordHash: input.passwordHash ?? null,
-              googleId: input.googleId ?? null,
-              emailVerifiedAt: input.emailVerified ? new Date() : null,
-            })
-            .returning(),
+        const user = await tx.records('users').insert({
+          ...newUpdatedRecord(),
+          email: input.email,
+          emailKey: input.email.toLowerCase(),
+          name: input.name,
+          passwordHash: input.passwordHash ?? null,
+          googleId: input.googleId ?? null,
+          emailVerifiedAt: input.emailVerified ? new Date() : null,
+          failedLoginCount: 0,
+          lockedUntil: null,
+        });
+        const workspace = await createWorkspace(
+          tx,
+          user.id,
+          input.workspaceName ?? input.name + "'s workspace",
         );
-        const workspace = one(
-          await tx
-            .insert(workspaces)
-            .values({ name: input.workspaceName ?? `${input.name}'s workspace` })
-            .returning(),
-        );
-        await tx
-          .insert(workspaceMembers)
-          .values({ workspaceId: workspace.id, userId: user.id, role: 'owner' });
         return { user, workspace };
       });
     } catch (err) {
@@ -72,9 +65,11 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
     }
   }
 
-  async function startSession(userId: string, userAgent?: string) {
+  async function startSession(userId: string, userAgent?: string, tx = db) {
     const refreshToken = randomToken();
-    await db.insert(refreshTokens).values({
+    await tx.records('refresh_tokens').insert({
+      ...newRecord(),
+      revokedAt: null,
       userId,
       tokenHash: sha256(refreshToken),
       expiresAt: new Date(Date.now() + config.REFRESH_TOKEN_TTL_DAYS * DAY_MS),
@@ -83,11 +78,10 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
     return { accessToken: signAccessToken(config, userId), refreshToken };
   }
 
-  async function revokeAllSessions(userId: string) {
-    await db
-      .update(refreshTokens)
-      .set({ revokedAt: new Date() })
-      .where(and(eq(refreshTokens.userId, userId), isNull(refreshTokens.revokedAt)));
+  async function revokeAllSessions(tx: Db, userId: string) {
+    await tx
+      .records('refresh_tokens')
+      .updateMany({ userId, revokedAt: null }, { revokedAt: new Date() });
   }
 
   async function issueEmailToken(
@@ -96,7 +90,9 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
     ttlMs: number,
   ) {
     const token = randomToken();
-    await db.insert(emailTokens).values({
+    await db.records('email_tokens').insert({
+      ...newRecord(),
+      usedAt: null,
       userId,
       type,
       tokenHash: sha256(token),
@@ -106,25 +102,23 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
   }
 
   /** Atomically marks a token as used, so every link works exactly once. */
-  async function consumeEmailToken(type: 'verify_email' | 'reset_password', rawToken: string) {
-    const rows = await db
-      .update(emailTokens)
-      .set({ usedAt: new Date() })
-      .where(
-        and(
-          eq(emailTokens.tokenHash, sha256(rawToken)),
-          eq(emailTokens.type, type),
-          isNull(emailTokens.usedAt),
-          gt(emailTokens.expiresAt, new Date()),
-        ),
-      )
-      .returning({ userId: emailTokens.userId });
-    const row = rows[0];
-    if (!row) throw new AppError(400, 'This link is invalid or has expired', 'invalid_token');
+  async function consumeEmailToken(tx: Db, type: EmailToken['type'], rawToken: string) {
+    const tokens = tx.records('email_tokens');
+    const match = {
+      tokenHash: sha256(rawToken),
+      type,
+      usedAt: null,
+      expiresAt: { $gt: new Date() },
+    };
+    const row = await tokens.findOne(match);
+    const result = row && (await tokens.update(match, { usedAt: new Date() }));
+    if (!row || !result?.matchedCount) {
+      throw new AppError(400, 'This link is invalid or has expired', 'invalid_token');
+    }
     return row.userId;
   }
 
-  async function sendVerificationEmail(user: UserRow) {
+  async function sendVerificationEmail(user: User) {
     try {
       const token = await issueEmailToken(user.id, 'verify_email', DAY_MS);
       await email.send({
@@ -158,11 +152,7 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
     },
 
     async login(emailAddress: string, password: string) {
-      const [user] = await db
-        .select()
-        .from(users)
-        .where(sql`lower(${users.email}) = ${emailAddress}`)
-        .limit(1);
+      const user = await db.records('users').findOne({ emailKey: emailAddress.toLowerCase() });
 
       const now = new Date();
       if (user?.lockedUntil && user.lockedUntil > now) {
@@ -172,15 +162,20 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
       const ok = await bcrypt.compare(password, user?.passwordHash ?? dummyHash);
       if (!user || !user.passwordHash || !ok) {
         if (user) {
-          const previous = user.lockedUntil && user.lockedUntil <= now ? 0 : user.failedLoginCount;
-          const failed = previous + 1;
-          await db
-            .update(users)
-            .set({
-              failedLoginCount: failed,
-              lockedUntil: failed >= MAX_FAILED_LOGINS ? new Date(now.getTime() + LOCK_MS) : null,
-            })
-            .where(eq(users.id, user.id));
+          await db.transaction(async (tx) => {
+            const users = tx.records('users');
+            const current = await users.findOne({ id: user.id, passwordHash: user.passwordHash });
+            if (!current || (current.lockedUntil && current.lockedUntil > now)) return;
+            const failedLoginCount = (current.lockedUntil ? 0 : current.failedLoginCount) + 1;
+            await users.update(
+              { id: user.id },
+              {
+                failedLoginCount,
+                lockedUntil:
+                  failedLoginCount >= MAX_FAILED_LOGINS ? new Date(now.getTime() + LOCK_MS) : null,
+              },
+            );
+          });
         }
         throw new AppError(401, 'Invalid email or password', 'invalid_credentials');
       }
@@ -193,58 +188,55 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
         );
       }
       if (user.failedLoginCount > 0 || user.lockedUntil) {
-        await db
-          .update(users)
-          .set({ failedLoginCount: 0, lockedUntil: null })
-          .where(eq(users.id, user.id));
+        await db.records('users').update(
+          {
+            id: user.id,
+            passwordHash: user.passwordHash,
+            failedLoginCount: user.failedLoginCount,
+            lockedUntil: user.lockedUntil,
+          },
+          { failedLoginCount: 0, lockedUntil: null },
+        );
       }
       return user;
     },
 
     /** Rotates the refresh token. Reusing an already-rotated token revokes every session. */
     async refresh(rawToken: string, userAgent?: string) {
-      const [row] = await db
-        .select()
-        .from(refreshTokens)
-        .where(eq(refreshTokens.tokenHash, sha256(rawToken)))
-        .limit(1);
-      if (!row) throw unauthorized('Session expired');
-
-      if (row.revokedAt) {
-        await revokeAllSessions(row.userId); // possible token theft
-        throw unauthorized('Session expired');
-      }
-      if (row.expiresAt <= new Date()) throw unauthorized('Session expired');
-
-      const revoked = await db
-        .update(refreshTokens)
-        .set({ revokedAt: new Date() })
-        .where(and(eq(refreshTokens.id, row.id), isNull(refreshTokens.revokedAt)))
-        .returning({ id: refreshTokens.id });
-      if (revoked.length === 0) throw unauthorized('Session expired');
-
-      return startSession(row.userId, userAgent);
+      const next = await db.transaction(async (tx) => {
+        const tokens = tx.records('refresh_tokens');
+        const row = await tokens.findOne({ tokenHash: sha256(rawToken) });
+        if (!row) return null;
+        if (row.revokedAt) {
+          await revokeAllSessions(tx, row.userId);
+          return null;
+        }
+        if (row.expiresAt <= new Date()) return null;
+        await tokens.update({ id: row.id }, { revokedAt: new Date() });
+        return startSession(row.userId, userAgent, tx);
+      });
+      if (!next) throw unauthorized('Session expired');
+      return next;
     },
 
     async logout(rawToken: string | undefined) {
       if (!rawToken) return;
       await db
-        .update(refreshTokens)
-        .set({ revokedAt: new Date() })
-        .where(and(eq(refreshTokens.tokenHash, sha256(rawToken)), isNull(refreshTokens.revokedAt)));
+        .records('refresh_tokens')
+        .update({ tokenHash: sha256(rawToken), revokedAt: null }, { revokedAt: new Date() });
     },
 
     async getUser(userId: string) {
-      const [user] = await db.select().from(users).where(eq(users.id, userId)).limit(1);
-      return user;
+      return db.records('users').findOne({ id: userId });
     },
 
     async verifyEmail(token: string) {
-      const userId = await consumeEmailToken('verify_email', token);
-      await db
-        .update(users)
-        .set({ emailVerifiedAt: new Date() })
-        .where(and(eq(users.id, userId), isNull(users.emailVerifiedAt)));
+      await db.transaction(async (tx) => {
+        const userId = await consumeEmailToken(tx, 'verify_email', token);
+        await tx
+          .records('users')
+          .update({ id: userId, emailVerifiedAt: null }, { emailVerifiedAt: new Date() });
+      });
     },
 
     async resendVerification(userId: string) {
@@ -254,11 +246,7 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
 
     /** Always resolves, so the response never reveals whether an account exists. */
     async requestPasswordReset(emailAddress: string) {
-      const [user] = await db
-        .select()
-        .from(users)
-        .where(sql`lower(${users.email}) = ${emailAddress}`)
-        .limit(1);
+      const user = await db.records('users').findOne({ emailKey: emailAddress.toLowerCase() });
       if (!user) return;
       try {
         const token = await issueEmailToken(user.id, 'reset_password', 60 * 60_000);
@@ -272,52 +260,45 @@ export function createAuthService(deps: { db: Db; config: Config; email: EmailSe
     },
 
     async resetPassword(token: string, newPassword: string) {
-      const userId = await consumeEmailToken('reset_password', token);
       const passwordHash = await hash(newPassword);
-      await db
-        .update(users)
-        .set({
-          passwordHash,
-          failedLoginCount: 0,
-          lockedUntil: null,
-          updatedAt: new Date(),
-          // they proved they own the mailbox
-          emailVerifiedAt: sql`coalesce(${users.emailVerifiedAt}, now())`,
-        })
-        .where(eq(users.id, userId));
-      await revokeAllSessions(userId);
+      await db.transaction(async (tx) => {
+        const userId = await consumeEmailToken(tx, 'reset_password', token);
+        const users = tx.records('users');
+        const user = await users.findOne({ id: userId });
+        if (!user) throw new AppError(400, 'This link is invalid or has expired', 'invalid_token');
+        await users.update(
+          { id: userId },
+          {
+            passwordHash,
+            failedLoginCount: 0,
+            lockedUntil: null,
+            updatedAt: new Date(),
+            emailVerifiedAt: user.emailVerifiedAt ?? new Date(),
+          },
+        );
+        await revokeAllSessions(tx, userId);
+      });
     },
 
     async loginWithGoogle(profile: GoogleProfile) {
       if (!profile.emailVerified) {
         throw new AppError(403, 'Your Google email is not verified', 'email_not_verified');
       }
-      const [byGoogleId] = await db
-        .select()
-        .from(users)
-        .where(eq(users.googleId, profile.sub))
-        .limit(1);
-      if (byGoogleId) return byGoogleId;
-
-      const [byEmail] = await db
-        .select()
-        .from(users)
-        .where(sql`lower(${users.email}) = ${profile.email}`)
-        .limit(1);
-      if (byEmail) {
-        // Google verified this address, so it is safe to link to the existing account
-        return one(
-          await db
-            .update(users)
-            .set({
-              googleId: profile.sub,
-              emailVerifiedAt: sql`coalesce(${users.emailVerifiedAt}, now())`,
-              updatedAt: new Date(),
-            })
-            .where(eq(users.id, byEmail.id))
-            .returning(),
-        );
-      }
+      const linkedUser = await db.transaction(async (tx) => {
+        const users = tx.records('users');
+        const byGoogleId = await users.findOne({ googleId: profile.sub });
+        if (byGoogleId) return byGoogleId;
+        const byEmail = await users.findOne({ emailKey: profile.email.toLowerCase() });
+        if (!byEmail) return null;
+        const fields = {
+          googleId: profile.sub,
+          emailVerifiedAt: byEmail.emailVerifiedAt ?? new Date(),
+          updatedAt: new Date(),
+        };
+        await users.update({ id: byEmail.id }, fields);
+        return { ...byEmail, ...fields };
+      });
+      if (linkedUser) return linkedUser;
 
       const { user } = await createAccount({
         email: profile.email,
